@@ -1,5 +1,6 @@
 package com.fileshare.transfer;
 
+import com.fileshare.transfer.TransferProgress.Direction;
 import com.fileshare.util.Sha256;
 
 import java.io.BufferedInputStream;
@@ -16,18 +17,67 @@ import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 
-/** Sends one file to a receiver over TCP. */
+/** Sends files to a receiver over TCP, one connection per file. */
 public final class FileSender {
 
+    /** Outcome of one file in {@link #sendAll}: exactly one of sha256 / error is non-null. */
+    public record Result(Path file, String sha256, String error) {
+        public boolean succeeded() {
+            return error == null;
+        }
+    }
+
+    private final TransferListener listener;
+
+    public FileSender() {
+        this(TransferListener.NONE);
+    }
+
+    public FileSender(TransferListener listener) {
+        this.listener = Objects.requireNonNull(listener, "listener");
+    }
+
     /**
-     * Sends {@code file} to the receiver at {@code host:port}.
+     * Sends several files one after another. A failure never stops the remaining files;
+     * check each {@link Result}.
+     */
+    public List<Result> sendAll(List<Path> files, String host, int port) {
+        List<Result> results = new ArrayList<>();
+        for (Path file : files) {
+            try {
+                results.add(new Result(file, send(file, host, port), null));
+            } catch (TransferException e) {
+                results.add(new Result(file, null, e.getMessage()));
+            }
+        }
+        return results;
+    }
+
+    /**
+     * Sends one file to the receiver at {@code host:port}.
      *
      * @return the SHA-256 hash (hex) of the file that was sent
-     * @throws TransferException if the file is invalid, the connection fails,
-     *                           or the receiver reports a problem
      */
     public String send(Path file, String host, int port) throws TransferException {
+        ProgressTracker tracker = new ProgressTracker(
+                Direction.SEND, String.valueOf(file.getFileName()), sizeOrZero(file), listener);
+        tracker.start();
+        try {
+            String checksum = transmit(file, host, port, tracker);
+            tracker.complete(file);
+            return checksum;
+        } catch (TransferException | RuntimeException e) {
+            tracker.fail(e);
+            throw e;
+        }
+    }
+
+    private String transmit(Path file, String host, int port, ProgressTracker tracker)
+            throws TransferException {
         validate(file);
 
         try (Socket socket = new Socket()) {
@@ -37,7 +87,7 @@ public final class FileSender {
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
 
-            byte[] checksum = writeFile(file, out);
+            byte[] checksum = writeFile(file, out, tracker);
             checkReceiverReply(in);
             return Sha256.toHex(checksum);
 
@@ -50,6 +100,14 @@ public final class FileSender {
             throw new TransferException("The connection timed out.", e);
         } catch (IOException e) {
             throw new TransferException("Transfer failed: " + e.getMessage(), e);
+        }
+    }
+
+    private static long sizeOrZero(Path file) {
+        try {
+            return Files.isRegularFile(file) ? Files.size(file) : 0;
+        } catch (IOException e) {
+            return 0;
         }
     }
 
@@ -66,16 +124,15 @@ public final class FileSender {
     }
 
     /** Writes header, file content and checksum. Returns the checksum. */
-    private byte[] writeFile(Path file, DataOutputStream out) throws IOException, TransferException {
+    private byte[] writeFile(Path file, DataOutputStream out, ProgressTracker tracker)
+            throws IOException, TransferException {
         long size = Files.size(file);
 
-        // Header
         out.writeInt(ProtocolConstants.MAGIC);
         out.writeByte(ProtocolConstants.VERSION);
         out.writeUTF(file.getFileName().toString());
         out.writeLong(size);
 
-        // Body: stream the file in chunks, hashing as we go.
         MessageDigest digest = Sha256.newDigest();
         byte[] buffer = new byte[ProtocolConstants.BUFFER_SIZE];
         long remaining = size;
@@ -89,10 +146,10 @@ public final class FileSender {
                 out.write(buffer, 0, read);
                 digest.update(buffer, 0, read);
                 remaining -= read;
+                tracker.add(read);
             }
         }
 
-        // Trailer: the checksum lets the receiver verify integrity.
         byte[] checksum = digest.digest();
         out.write(checksum);
         out.flush();
@@ -116,6 +173,8 @@ public final class FileSender {
                     throw new TransferException("The receiver rejected the request.");
             case RECEIVER_ERROR ->
                     throw new TransferException("The receiver could not save the file.");
+            case BUSY ->
+                    throw new TransferException("The receiver is busy with too many transfers. Try again later.");
         }
     }
 }

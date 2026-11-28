@@ -6,7 +6,8 @@ enum TransferStatus {
     SUCCESS(0),
     CHECKSUM_MISMATCH(1),
     INVALID_REQUEST(2),
-    RECEIVER_ERROR(3);
+    RECEIVER_ERROR(3),
+    BUSY(4);
 
     private final int code;
 

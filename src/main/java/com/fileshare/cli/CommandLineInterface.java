@@ -10,10 +10,18 @@ import com.fileshare.discovery.LeaveReason;
 import com.fileshare.transfer.FileReceiver;
 import com.fileshare.transfer.FileSender;
 import com.fileshare.transfer.TransferException;
+import com.fileshare.transfer.TransferListener;
+import com.fileshare.transfer.TransferProgress;
+import com.fileshare.util.Formatters;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 
 /** Parses command-line arguments and runs the matching action. */
@@ -52,35 +60,57 @@ public final class CommandLineInterface {
         }
     }
 
-    private int runSend(String[] args) throws TransferException {
-        if (args.length != 4) {
-            throw new IllegalArgumentException("'send' needs: <host> <port> <file>");
+    private int runSend(String[] args) {
+        if (args.length < 4) {
+            throw new IllegalArgumentException("'send' needs: <host> <port> <file>...");
         }
         String host = args[1];
         int port = parsePort(args[2]);
-        Path file = Path.of(args[3]);
+        List<Path> files = Arrays.stream(args, 3, args.length).map(Path::of).toList();
 
-        System.out.println("Sending " + file + " to " + host + ":" + port + " ...");
-        String checksum = new FileSender().send(file, host, port);
-        System.out.println("Done. The receiver verified the file.");
-        System.out.println("SHA-256: " + checksum);
-        return EXIT_OK;
+        System.out.println("Sending " + files.size() + " file(s) to " + host + ":" + port + " ...");
+        List<FileSender.Result> results =
+                new FileSender(new ConsoleTransferListener()).sendAll(files, host, port);
+
+        long succeeded = results.stream().filter(FileSender.Result::succeeded).count();
+        for (FileSender.Result result : results) {
+            if (result.succeeded()) {
+                System.out.println("  OK     " + result.file().getFileName() + "  SHA-256: " + result.sha256());
+            } else {
+                System.out.println("  FAILED " + result.file() + "  (" + result.error() + ")");
+            }
+        }
+        System.out.println(succeeded + " of " + results.size() + " file(s) sent.");
+        return succeeded == results.size() ? EXIT_OK : EXIT_FAILURE;
     }
 
-    private int runReceive(String[] args) throws TransferException {
-        if (args.length < 2 || args.length > 3) {
-            throw new IllegalArgumentException("'receive' needs: <port> [outputDir]");
+    private int runReceive(String[] args) throws TransferException, DiscoveryException {
+        if (args.length < 2 || args.length > 4) {
+            throw new IllegalArgumentException("'receive' needs: <port> [outputDir] [displayName]");
         }
         int port = parsePort(args[1]);
-        Path outputDirectory = Path.of(args.length == 3 ? args[2] : DEFAULT_OUTPUT_DIRECTORY);
+        Path outputDirectory = Path.of(args.length >= 3 ? args[2] : DEFAULT_OUTPUT_DIRECTORY);
 
-        try (FileReceiver receiver = new FileReceiver(port, outputDirectory)) {
-            System.out.println("Listening on port " + receiver.getLocalPort()
-                    + ". Files will be saved to: " + outputDirectory.toAbsolutePath());
-            System.out.println("Waiting for one file ...");
-            Path saved = receiver.receiveOneFile();
-            System.out.println("Received and verified: " + saved.toAbsolutePath());
-        }
+        FileReceiver receiver = new FileReceiver(port, outputDirectory, new ConsoleTransferListener());
+        receiver.start();
+        // Optional: announce this receiver on the network, with its real port.
+        DiscoveryService discovery = args.length == 4 ? startDiscovery(args[3], receiver.getLocalPort()) : null;
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (discovery != null) {
+                discovery.close();
+            }
+            try {
+                receiver.close();
+            } catch (TransferException e) {
+                System.err.println("Error: " + e.getMessage());
+            }
+        }, "receiver-shutdown"));
+
+        System.out.println("Receiving on 127.0.0.1:" + receiver.getLocalPort()
+                + " (this computer only). Saving to: " + outputDirectory.toAbsolutePath());
+        System.out.println("Press Ctrl+C to stop.");
+        waitForever();
         return EXIT_OK;
     }
 
@@ -90,26 +120,31 @@ public final class CommandLineInterface {
         }
         String name = args.length >= 2 ? args[1] : defaultDeviceName();
         int transferPort = args.length == 3 ? parsePort(args[2]) : DEFAULT_TRANSFER_PORT;
-        DeviceInfo self = DeviceInfo.create(name, transferPort);
 
-        DiscoveryService service = new DiscoveryService(self, DiscoveryConfig.defaults());
-        // Ctrl+C does not unwind the stack, so try-with-resources would never run.
-        // A shutdown hook makes sure the GOODBYE message is sent.
+        DiscoveryService service = startDiscovery(name, transferPort);
+        // Ctrl+C does not unwind the stack, so a shutdown hook makes sure GOODBYE is sent.
         Runtime.getRuntime().addShutdownHook(new Thread(service::close, "discovery-shutdown"));
 
+        System.out.println("Looking for other FileShare devices. Press Ctrl+C to stop.");
+        waitForever();
+        return EXIT_OK;
+    }
+
+    private static DiscoveryService startDiscovery(String name, int transferPort) throws DiscoveryException {
+        DeviceInfo self = DeviceInfo.create(name, transferPort);
+        DiscoveryService service = new DiscoveryService(self, DiscoveryConfig.defaults());
         service.addListener(new ConsoleDeviceListener());
         service.start();
-
         System.out.println("This device: " + self.displayName() + " (" + self.shortId() + ")");
-        System.out.println("Looking for other FileShare devices. Press Ctrl+C to stop.");
-        System.out.println("(File transfers are still restricted to localhost.)");
+        return service;
+    }
 
+    private static void waitForever() {
         try {
-            new CountDownLatch(1).await(); // block until the process is stopped
+            new CountDownLatch(1).await(); // until the process is stopped
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        return EXIT_OK;
     }
 
     private static String defaultDeviceName() {
@@ -139,15 +174,50 @@ public final class CommandLineInterface {
         System.err.println("""
 
                 Usage:
-                  receive <port> [outputDir]            Wait for one file (default dir: received)
-                  send <host> <port> <file>             Send a file to a receiver
-                  discover [displayName] [transferPort] Find other FileShare devices on the network
+                  receive <port> [outputDir] [displayName]  Receive files until Ctrl+C (default dir: received).
+                                                            With a displayName, also announce on the network.
+                  send <host> <port> <file>...              Send one or more files to a receiver
+                  discover [displayName] [transferPort]     Find other FileShare devices on the network
 
                 Examples:
-                  receive 50505 received
-                  send localhost 50505 C:\\Users\\me\\photo.jpg
-                  discover Alice 50505
+                  receive 50505 received Alice
+                  send localhost 50505 C:\\Users\\me\\photo.jpg C:\\Users\\me\\notes.txt
+                  discover Bob 50506
                 """);
+    }
+
+    /** Prints transfer progress every 10%, plus the final result. Called from background threads. */
+    private static final class ConsoleTransferListener implements TransferListener {
+
+        private final Map<UUID, Integer> lastStep = new ConcurrentHashMap<>();
+
+        @Override
+        public void transferUpdated(TransferProgress p) {
+            String tag = p.direction() == TransferProgress.Direction.SEND ? "[SEND]" : "[RECV]";
+            switch (p.state()) {
+                case ACTIVE -> {
+                    int step = p.percent() / 10;
+                    Integer previous = lastStep.put(p.id(), step);
+                    if (previous == null || step > previous) {
+                        String eta = p.remaining().map(Formatters::duration).orElse("?");
+                        System.out.println(tag + " " + p.fileName() + "  " + p.percent() + "%  ("
+                                + Formatters.bytes(p.transferredBytes()) + " / "
+                                + Formatters.bytes(p.totalBytes()) + ")  "
+                                + Formatters.speed(p.bytesPerSecond()) + "  ETA " + eta);
+                    }
+                }
+                case COMPLETED -> {
+                    lastStep.remove(p.id());
+                    System.out.println(tag + " done: " + p.localFile().map(Path::toString).orElse(p.fileName())
+                            + "  (" + Formatters.bytes(p.totalBytes()) + ", avg "
+                            + Formatters.speed(p.bytesPerSecond()) + ")");
+                }
+                case FAILED -> {
+                    lastStep.remove(p.id());
+                    System.err.println(tag + " FAILED: " + p.fileName() + "  (" + p.message() + ")");
+                }
+            }
+        }
     }
 
     /** Prints discovery events. Called from background threads. */
