@@ -84,10 +84,10 @@ class PersistentTransferTest {
             DataOutputStream outB = new DataOutputStream(b.getOutputStream());
 
             // Both transfers start and stay unfinished...
-            writeHeader(outA, "a.bin", dataA.length);
+            writeHeader(outA, a, "a.bin", dataA.length);
             outA.write(dataA, 0, half);
             outA.flush();
-            writeHeader(outB, "b.bin", dataB.length);
+            writeHeader(outB, b, "b.bin", dataB.length);
             outB.write(dataB, 0, half);
             outB.flush();
 
@@ -107,7 +107,7 @@ class PersistentTransferTest {
     void abortedTransferIsReportedAndCleanedUp() throws Exception {
         try (Socket socket = new Socket("127.0.0.1", receiver.getLocalPort())) {
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-            writeHeader(out, "broken.bin", 1000);
+            writeHeader(out, socket, "broken.bin", 1000);
             out.write(new byte[100]); // promised 1000 bytes, sends only 100
             out.flush();
             waitUntil(() -> !receiverEvents.inFlight().isEmpty());
@@ -155,19 +155,28 @@ class PersistentTransferTest {
         return data;
     }
 
-    private static void writeHeader(DataOutputStream out, String name, long size) throws IOException {
+    private static void writeHeader(DataOutputStream out, Socket socket,
+                                    String name, long size) throws IOException {
         out.writeInt(ProtocolConstants.MAGIC);
         out.writeByte(ProtocolConstants.VERSION);
+        out.writeLong(0);
+        out.writeLong(1);
+        out.writeUTF("Test sender");
         out.writeUTF(name);
         out.writeLong(size);
+        out.flush();
+
+        DataInputStream in = new DataInputStream(socket.getInputStream());
+        assertEquals(TransferStatus.ACCEPTED.code(), in.readUnsignedByte());
     }
 
-    /** Sends the rest of the data plus the checksum and returns the receiver's status byte. */
+    /** Sends the rest of the data plus the checksum and returns the receiver's final status byte. */
     private static int finish(DataOutputStream out, Socket socket, byte[] data, int alreadySent) throws IOException {
         out.write(data, alreadySent, data.length - alreadySent);
         out.write(Sha256.newDigest().digest(data));
         out.flush();
-        return new DataInputStream(socket.getInputStream()).readUnsignedByte();
+        DataInputStream in = new DataInputStream(socket.getInputStream());
+        return in.readUnsignedByte();   // final status
     }
 
     private static void assertWellFormedProgress(List<TransferProgress> events) {

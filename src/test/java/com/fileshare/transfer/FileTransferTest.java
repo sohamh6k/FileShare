@@ -143,18 +143,24 @@ class FileTransferTest {
         });
     }
 
-    /** Speaks the protocol by hand so tests can send malicious or broken data. Returns the status byte. */
+    /** Speaks protocol v2 by hand. Returns the final status byte. */
     private int sendRaw(int port, String fileName, byte[] content, byte[] checksum) throws IOException {
         try (Socket socket = new Socket("localhost", port)) {
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            DataInputStream in = new DataInputStream(socket.getInputStream());
             out.writeInt(ProtocolConstants.MAGIC);
             out.writeByte(ProtocolConstants.VERSION);
+            out.writeLong(0);              // claimed sender ID (high bits)
+            out.writeLong(1);              // claimed sender ID (low bits)
+            out.writeUTF("Test sender");
             out.writeUTF(fileName);
             out.writeLong(content.length);
+            out.flush();
+            assertEquals(TransferStatus.ACCEPTED.code(), in.readUnsignedByte());
             out.write(content);
             out.write(checksum);
             out.flush();
-            return new DataInputStream(socket.getInputStream()).readUnsignedByte();
+            return in.readUnsignedByte();
         }
     }
 

@@ -9,20 +9,32 @@ import com.fileshare.discovery.DiscoveryService;
 import com.fileshare.discovery.LeaveReason;
 import com.fileshare.transfer.FileReceiver;
 import com.fileshare.transfer.FileSender;
+import com.fileshare.transfer.IncomingTransferRequest;
+import com.fileshare.transfer.ReceiverConfig;
+import com.fileshare.transfer.SenderInfo;
 import com.fileshare.transfer.TransferException;
 import com.fileshare.transfer.TransferListener;
 import com.fileshare.transfer.TransferProgress;
+import com.fileshare.transfer.TransferRequestHandler;
 import com.fileshare.util.Formatters;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /** Parses command-line arguments and runs the matching action. */
 public final class CommandLineInterface {
@@ -68,9 +80,11 @@ public final class CommandLineInterface {
         int port = parsePort(args[2]);
         List<Path> files = Arrays.stream(args, 3, args.length).map(Path::of).toList();
 
-        System.out.println("Sending " + files.size() + " file(s) to " + host + ":" + port + " ...");
+        SenderInfo me = new SenderInfo(UUID.randomUUID(), defaultDeviceName());
+        System.out.println("Sending " + files.size() + " file(s) to " + host + ":" + port
+                + " (the receiver must accept each one) ...");
         List<FileSender.Result> results =
-                new FileSender(new ConsoleTransferListener()).sendAll(files, host, port);
+                new FileSender(new ConsoleTransferListener(), me).sendAll(files, host, port);
 
         long succeeded = results.stream().filter(FileSender.Result::succeeded).count();
         for (FileSender.Result result : results) {
@@ -85,16 +99,37 @@ public final class CommandLineInterface {
     }
 
     private int runReceive(String[] args) throws TransferException, DiscoveryException {
-        if (args.length < 2 || args.length > 4) {
-            throw new IllegalArgumentException("'receive' needs: <port> [outputDir] [displayName]");
+        if (args.length < 2) {
+            throw new IllegalArgumentException("'receive' needs: <port> [outputDir] [options]");
         }
         int port = parsePort(args[1]);
-        Path outputDirectory = Path.of(args.length >= 3 ? args[2] : DEFAULT_OUTPUT_DIRECTORY);
+        Path outputDirectory = Path.of(DEFAULT_OUTPUT_DIRECTORY);
+        ReceiverConfig config = ReceiverConfig.defaults();
+        String deviceName = null;
+        boolean autoAccept = false;
 
-        FileReceiver receiver = new FileReceiver(port, outputDirectory, new ConsoleTransferListener());
+        for (int i = 2; i < args.length; i++) {
+            switch (args[i]) {
+                case "--name" -> deviceName = requireValue(args, ++i);
+                case "--auto-accept" -> autoAccept = true;
+                case "--timeout" -> config = config.withRequestTimeout(
+                        Duration.ofSeconds(parsePositiveLong(requireValue(args, ++i), "--timeout")));
+                case "--max-size" -> config = config.withMaxFileSizeBytes(
+                        parsePositiveLong(requireValue(args, ++i), "--max-size") * 1024 * 1024);
+                default -> {
+                    if (args[i].startsWith("--")) {
+                        throw new IllegalArgumentException("Unknown option: " + args[i]);
+                    }
+                    outputDirectory = Path.of(args[i]);
+                }
+            }
+        }
+
+        TransferRequestHandler handler = autoAccept ? TransferRequestHandler.ACCEPT_ALL : new ConsolePromptHandler();
+        FileReceiver receiver = new FileReceiver(port, outputDirectory, config, handler, new ConsoleTransferListener());
         receiver.start();
         // Optional: announce this receiver on the network, with its real port.
-        DiscoveryService discovery = args.length == 4 ? startDiscovery(args[3], receiver.getLocalPort()) : null;
+        DiscoveryService discovery = deviceName != null ? startDiscovery(deviceName, receiver.getLocalPort()) : null;
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (discovery != null) {
@@ -109,6 +144,9 @@ public final class CommandLineInterface {
 
         System.out.println("Receiving on 127.0.0.1:" + receiver.getLocalPort()
                 + " (this computer only). Saving to: " + outputDirectory.toAbsolutePath());
+        System.out.println("Requests expire after " + config.requestTimeout().toSeconds() + " s; maximum file size "
+                + Formatters.bytes(config.maxFileSizeBytes()) + "; "
+                + (autoAccept ? "AUTO-ACCEPTING everything." : "you will be asked about each file."));
         System.out.println("Press Ctrl+C to stop.");
         waitForever();
         return EXIT_OK;
@@ -170,20 +208,102 @@ public final class CommandLineInterface {
         }
     }
 
+    private static String requireValue(String[] args, int index) {
+        if (index >= args.length) {
+            throw new IllegalArgumentException("Missing value for " + args[index - 1]);
+        }
+        return args[index];
+    }
+
+    private static long parsePositiveLong(String text, String option) {
+        try {
+            long value = Long.parseLong(text);
+            if (value < 1 || value > 1_000_000_000L) {
+                throw new IllegalArgumentException(option + " must be between 1 and 1000000000.");
+            }
+            return value;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid number for " + option + ": " + text);
+        }
+    }
+
     private static void printUsage() {
         System.err.println("""
 
                 Usage:
-                  receive <port> [outputDir] [displayName]  Receive files until Ctrl+C (default dir: received).
-                                                            With a displayName, also announce on the network.
-                  send <host> <port> <file>...              Send one or more files to a receiver
-                  discover [displayName] [transferPort]     Find other FileShare devices on the network
+                  receive <port> [outputDir] [options]   Receive files until Ctrl+C (default dir: received)
+                      --name <displayName>   also announce this receiver on the network
+                      --auto-accept          accept every request without asking
+                      --timeout <seconds>    how long to wait for your answer (default 60, max 120)
+                      --max-size <MB>        reject larger files (default 10240)
+                  send <host> <port> <file>...           Send one or more files (the receiver must accept)
+                  discover [displayName] [transferPort]  Find other FileShare devices on the network
 
                 Examples:
-                  receive 50505 received Alice
+                  receive 50505 received --name Alice
                   send localhost 50505 C:\\Users\\me\\photo.jpg C:\\Users\\me\\notes.txt
                   discover Bob 50506
                 """);
+    }
+
+    /** Asks on the console. One question at a time; the request timeout keeps running while others wait. */
+    private static final class ConsolePromptHandler implements TransferRequestHandler {
+
+        private final BlockingQueue<String> lines = new LinkedBlockingQueue<>();
+        private final Object promptLock = new Object();
+
+        ConsolePromptHandler() {
+            // A dedicated reader thread, so a prompt that expires never leaves a blocked read behind.
+            Thread.ofPlatform().name("stdin-reader").daemon().start(() -> {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        lines.add(line);
+                    }
+                } catch (IOException ignored) {
+                    // stdin closed
+                }
+            });
+        }
+
+        @Override
+        public CompletableFuture<Boolean> handle(IncomingTransferRequest request) {
+            CompletableFuture<Boolean> decision = new CompletableFuture<>();
+            Thread.ofVirtual().start(() -> {
+                try {
+                    decision.complete(ask(request, decision));
+                } catch (InterruptedException e) {
+                    decision.complete(false);
+                }
+            });
+            return decision;
+        }
+
+        private boolean ask(IncomingTransferRequest r, CompletableFuture<Boolean> decision)
+                throws InterruptedException {
+            synchronized (promptLock) {
+                if (decision.isDone()) {
+                    return false; // expired while waiting for an earlier prompt
+                }
+                lines.clear(); // discard anything typed earlier
+                System.out.println();
+                System.out.println("Incoming file request (the sender is UNVERIFIED):");
+                System.out.println("  From: " + r.senderName() + "  at " + r.senderAddress().getHostAddress());
+                System.out.println("  File: " + r.fileName() + "  (" + Formatters.bytes(r.fileSize()) + ")");
+                System.out.print("Accept? [y/N] ");
+                System.out.flush();
+
+                while (!decision.isDone()) {
+                    String line = lines.poll(100, TimeUnit.MILLISECONDS);
+                    if (line != null) {
+                        String answer = line.trim();
+                        return answer.equalsIgnoreCase("y") || answer.equalsIgnoreCase("yes");
+                    }
+                }
+                System.out.println("(request expired)");
+                return false;
+            }
+        }
     }
 
     /** Prints transfer progress every 10%, plus the final result. Called from background threads. */

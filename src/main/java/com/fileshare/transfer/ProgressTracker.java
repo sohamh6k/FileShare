@@ -53,6 +53,15 @@ final class ProgressTracker {
         emit(State.ACTIVE, "", Optional.empty());
     }
 
+    /**
+     * Call when data starts flowing (after the receiver accepted), so the time spent
+     * waiting for the user does not distort the average speed.
+     */
+    void beginTransfer() {
+        startNanos = nanoClock.getAsLong();
+        lastEmitNanos = startNanos;
+    }
+
     /** Call after every chunk. Emits an update at most every 100 ms. */
     void add(long bytes) {
         if (finished) {

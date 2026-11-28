@@ -32,13 +32,20 @@ public final class FileSender {
     }
 
     private final TransferListener listener;
+    private final SenderInfo sender;
 
     public FileSender() {
-        this(TransferListener.NONE);
+        this(TransferListener.NONE, SenderInfo.anonymous());
     }
 
     public FileSender(TransferListener listener) {
+        this(listener, SenderInfo.anonymous());
+    }
+
+    /** @param sender what the receiver is told about us (it cannot verify it yet) */
+    public FileSender(TransferListener listener, SenderInfo sender) {
         this.listener = Objects.requireNonNull(listener, "listener");
+        this.sender = Objects.requireNonNull(sender, "sender");
     }
 
     /**
@@ -58,7 +65,8 @@ public final class FileSender {
     }
 
     /**
-     * Sends one file to the receiver at {@code host:port}.
+     * Sends one file to the receiver at {@code host:port}. Blocks until the receiver
+     * has decided (possibly waiting for a human) and, if accepted, until the file is verified.
      *
      * @return the SHA-256 hash (hex) of the file that was sent
      */
@@ -82,13 +90,24 @@ public final class FileSender {
 
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(host, port), ProtocolConstants.CONNECT_TIMEOUT_MS);
-            socket.setSoTimeout(ProtocolConstants.SOCKET_TIMEOUT_MS);
+            socket.setSoTimeout(ProtocolConstants.RESPONSE_WAIT_MS); // the receiver's user may take a while
 
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+            long size = Files.size(file);
 
-            byte[] checksum = writeFile(file, out, tracker);
-            checkReceiverReply(in);
+            // 1. Ask. Only this small request is sent before the receiver has agreed.
+            writeRequest(file.getFileName().toString(), size, out);
+            // 2. Wait for the decision.
+            expect(TransferStatus.ACCEPTED, in);
+
+            // 3. Send the data.
+            tracker.beginTransfer();
+            socket.setSoTimeout(ProtocolConstants.SOCKET_TIMEOUT_MS);
+            byte[] checksum = writeData(file, size, out, tracker);
+
+            // 4. Wait for the verdict.
+            expect(TransferStatus.SUCCESS, in);
             return Sha256.toHex(checksum);
 
         } catch (ConnectException e) {
@@ -123,16 +142,20 @@ public final class FileSender {
         }
     }
 
-    /** Writes header, file content and checksum. Returns the checksum. */
-    private byte[] writeFile(Path file, DataOutputStream out, ProgressTracker tracker)
-            throws IOException, TransferException {
-        long size = Files.size(file);
-
+    private void writeRequest(String fileName, long size, DataOutputStream out) throws IOException {
         out.writeInt(ProtocolConstants.MAGIC);
         out.writeByte(ProtocolConstants.VERSION);
-        out.writeUTF(file.getFileName().toString());
+        out.writeLong(sender.id().getMostSignificantBits());
+        out.writeLong(sender.id().getLeastSignificantBits());
+        out.writeUTF(sender.displayName());
+        out.writeUTF(fileName);
         out.writeLong(size);
+        out.flush();
+    }
 
+    /** Streams the file content followed by its SHA-256. Returns the checksum. */
+    private byte[] writeData(Path file, long size, DataOutputStream out, ProgressTracker tracker)
+            throws IOException, TransferException {
         MessageDigest digest = Sha256.newDigest();
         byte[] buffer = new byte[ProtocolConstants.BUFFER_SIZE];
         long remaining = size;
@@ -156,7 +179,7 @@ public final class FileSender {
         return checksum;
     }
 
-    private void checkReceiverReply(DataInputStream in) throws IOException, TransferException {
+    private void expect(TransferStatus expected, DataInputStream in) throws IOException, TransferException {
         int code = in.readUnsignedByte();
         TransferStatus status;
         try {
@@ -164,17 +187,8 @@ public final class FileSender {
         } catch (IllegalArgumentException e) {
             throw new TransferException("Receiver sent an unknown reply (" + code + ").", e);
         }
-
-        switch (status) {
-            case SUCCESS -> { /* all good */ }
-            case CHECKSUM_MISMATCH ->
-                    throw new TransferException("The receiver detected a corrupted file (checksum mismatch).");
-            case INVALID_REQUEST ->
-                    throw new TransferException("The receiver rejected the request.");
-            case RECEIVER_ERROR ->
-                    throw new TransferException("The receiver could not save the file.");
-            case BUSY ->
-                    throw new TransferException("The receiver is busy with too many transfers. Try again later.");
+        if (status != expected) {
+            throw new TransferException(status.describe());
         }
     }
 }

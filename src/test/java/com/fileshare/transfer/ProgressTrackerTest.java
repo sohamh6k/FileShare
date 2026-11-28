@@ -131,4 +131,17 @@ class ProgressTrackerTest {
         assertDoesNotThrow(() -> tracker.add(5));
         assertDoesNotThrow(() -> tracker.complete(Path.of("f")));
     }
+
+    @Test
+    void waitingBeforeTheTransferBeginsDoesNotAffectAverageSpeed() {
+        ProgressTracker tracker = tracker(1000);
+        tracker.start();
+        clock.addAndGet(30 * SECOND);   // the user takes 30 s to accept
+        tracker.beginTransfer();
+        clock.addAndGet(2 * SECOND);
+        tracker.add(1000);
+        tracker.complete(Path.of("file.bin"));
+
+        assertEquals(500.0, last().bytesPerSecond(), 0.001);
+    }
 }
