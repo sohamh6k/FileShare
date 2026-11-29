@@ -15,7 +15,8 @@ enum TransferStatus {
     DECLINED(6),
     TIMED_OUT(7),
     FILE_TOO_LARGE(8),
-    INSUFFICIENT_SPACE(9);
+    INSUFFICIENT_SPACE(9),
+    TOO_MANY_FILES(10);
 
     private final int code;
 
@@ -43,12 +44,13 @@ enum TransferStatus {
             case ACCEPTED -> "The receiver accepted the transfer.";
             case CHECKSUM_MISMATCH -> "The receiver detected a corrupted file (checksum mismatch).";
             case INVALID_REQUEST -> "The receiver rejected the request as invalid or unsupported.";
-            case RECEIVER_ERROR -> "The receiver could not save the file.";
+            case RECEIVER_ERROR -> "The receiver could not save the data.";
             case BUSY -> "The receiver is busy with too many transfers. Try again later.";
             case DECLINED -> "The receiver declined the transfer.";
             case TIMED_OUT -> "The receiver did not respond in time.";
-            case FILE_TOO_LARGE -> "The file is larger than the receiver allows.";
+            case FILE_TOO_LARGE -> "The transfer is larger than the receiver allows.";
             case INSUFFICIENT_SPACE -> "The receiver does not have enough free disk space.";
+            case TOO_MANY_FILES -> "The folder contains more files than the receiver allows.";
         };
     }
 }

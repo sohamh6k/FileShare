@@ -150,7 +150,8 @@ class FileTransferTest {
             DataInputStream in = new DataInputStream(socket.getInputStream());
             out.writeInt(ProtocolConstants.MAGIC);
             out.writeByte(ProtocolConstants.VERSION);
-            out.writeLong(0);              // claimed sender ID (high bits)
+            out.writeByte(ProtocolConstants.KIND_FILE);
+            out.writeLong(0);            // claimed sender ID (high bits)
             out.writeLong(1);              // claimed sender ID (low bits)
             out.writeUTF("Test sender");
             out.writeUTF(fileName);

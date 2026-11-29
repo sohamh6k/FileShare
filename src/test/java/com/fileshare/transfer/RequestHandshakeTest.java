@@ -231,6 +231,7 @@ class RequestHandshakeTest {
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
             out.writeInt(ProtocolConstants.MAGIC);
             out.writeByte(ProtocolConstants.VERSION);
+            out.writeByte(ProtocolConstants.KIND_FILE);
             out.writeLong(0);
             out.writeLong(1);
             out.writeUTF("Mallory");

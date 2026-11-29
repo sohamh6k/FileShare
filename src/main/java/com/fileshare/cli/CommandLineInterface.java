@@ -74,27 +74,29 @@ public final class CommandLineInterface {
 
     private int runSend(String[] args) {
         if (args.length < 4) {
-            throw new IllegalArgumentException("'send' needs: <host> <port> <file>...");
+            throw new IllegalArgumentException("'send' needs: <host> <port> <file-or-folder>...");
         }
         String host = args[1];
         int port = parsePort(args[2]);
-        List<Path> files = Arrays.stream(args, 3, args.length).map(Path::of).toList();
+        List<Path> paths = Arrays.stream(args, 3, args.length).map(Path::of).toList();
 
         SenderInfo me = new SenderInfo(UUID.randomUUID(), defaultDeviceName());
-        System.out.println("Sending " + files.size() + " file(s) to " + host + ":" + port
+        System.out.println("Sending " + paths.size() + " item(s) to " + host + ":" + port
                 + " (the receiver must accept each one) ...");
         List<FileSender.Result> results =
-                new FileSender(new ConsoleTransferListener(), me).sendAll(files, host, port);
+                new FileSender(new ConsoleTransferListener(), me).sendAll(paths, host, port);
 
         long succeeded = results.stream().filter(FileSender.Result::succeeded).count();
         for (FileSender.Result result : results) {
             if (result.succeeded()) {
-                System.out.println("  OK     " + result.file().getFileName() + "  SHA-256: " + result.sha256());
+                String detail = result.sha256() != null ? "SHA-256: " + result.sha256()
+                        : "folder: " + result.note();
+                System.out.println("  OK     " + result.file().getFileName() + "  " + detail);
             } else {
                 System.out.println("  FAILED " + result.file() + "  (" + result.error() + ")");
             }
         }
-        System.out.println(succeeded + " of " + results.size() + " file(s) sent.");
+        System.out.println(succeeded + " of " + results.size() + " item(s) sent.");
         return succeeded == results.size() ? EXIT_OK : EXIT_FAILURE;
     }
 
@@ -116,6 +118,8 @@ public final class CommandLineInterface {
                         Duration.ofSeconds(parsePositiveLong(requireValue(args, ++i), "--timeout")));
                 case "--max-size" -> config = config.withMaxFileSizeBytes(
                         parsePositiveLong(requireValue(args, ++i), "--max-size") * 1024 * 1024);
+                case "--max-files" -> config = config.withMaxFileCount(
+                        (int) parsePositiveLong(requireValue(args, ++i), "--max-files"));
                 default -> {
                     if (args[i].startsWith("--")) {
                         throw new IllegalArgumentException("Unknown option: " + args[i]);
@@ -144,9 +148,10 @@ public final class CommandLineInterface {
 
         System.out.println("Receiving on 127.0.0.1:" + receiver.getLocalPort()
                 + " (this computer only). Saving to: " + outputDirectory.toAbsolutePath());
-        System.out.println("Requests expire after " + config.requestTimeout().toSeconds() + " s; maximum file size "
-                + Formatters.bytes(config.maxFileSizeBytes()) + "; "
-                + (autoAccept ? "AUTO-ACCEPTING everything." : "you will be asked about each file."));
+        System.out.println("Requests expire after " + config.requestTimeout().toSeconds()
+                + " s; limits: " + Formatters.bytes(config.maxFileSizeBytes()) + " and "
+                + config.maxFileCount() + " files per transfer; "
+                + (autoAccept ? "AUTO-ACCEPTING everything." : "you will be asked about each request."));
         System.out.println("Press Ctrl+C to stop.");
         waitForever();
         return EXIT_OK;
@@ -231,17 +236,18 @@ public final class CommandLineInterface {
         System.err.println("""
 
                 Usage:
-                  receive <port> [outputDir] [options]   Receive files until Ctrl+C (default dir: received)
+                  receive <port> [outputDir] [options]   Receive files and folders until Ctrl+C (default dir: received)
                       --name <displayName>   also announce this receiver on the network
                       --auto-accept          accept every request without asking
                       --timeout <seconds>    how long to wait for your answer (default 60, max 120)
-                      --max-size <MB>        reject larger files (default 10240)
-                  send <host> <port> <file>...           Send one or more files (the receiver must accept)
+                      --max-size <MB>        reject larger transfers (default 10240)
+                      --max-files <count>    reject folders with more files (default 10000)
+                  send <host> <port> <file-or-folder>... Send files and/or folders (the receiver must accept)
                   discover [displayName] [transferPort]  Find other FileShare devices on the network
 
                 Examples:
                   receive 50505 received --name Alice
-                  send localhost 50505 C:\\Users\\me\\photo.jpg C:\\Users\\me\\notes.txt
+                  send localhost 50505 C:\\Users\\me\\photo.jpg C:\\Users\\me\\Documents\\project
                   discover Bob 50506
                 """);
     }
@@ -287,12 +293,18 @@ public final class CommandLineInterface {
                 }
                 lines.clear(); // discard anything typed earlier
                 System.out.println();
-                System.out.println("Incoming file request (the sender is UNVERIFIED):");
-                System.out.println("  From: " + r.senderName() + "  at " + r.senderAddress().getHostAddress());
-                System.out.println("  File: " + r.fileName() + "  (" + Formatters.bytes(r.fileSize()) + ")");
+                System.out.println("Incoming request (the sender is UNVERIFIED):");
+                System.out.println("  From:   " + r.senderName() + "  at " + r.senderAddress().getHostAddress());
+                if (r.kind() == IncomingTransferRequest.Kind.FOLDER) {
+                    System.out.println("  Folder: " + r.fileName() + "  (" + r.fileCount() + " files, "
+                            + Formatters.bytes(r.fileSize()) + ")");
+                } else {
+                    System.out.println("  File:   " + r.fileName() + "  (" + Formatters.bytes(r.fileSize()) + ")");
+                }
                 System.out.print("Accept? [y/N] ");
                 System.out.flush();
 
+                // The receiver ends the wait by completing or cancelling `decision` when the request expires.
                 while (!decision.isDone()) {
                     String line = lines.poll(100, TimeUnit.MILLISECONDS);
                     if (line != null) {

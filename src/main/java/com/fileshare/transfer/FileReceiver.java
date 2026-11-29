@@ -15,9 +15,13 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
-import java.nio.file.InvalidPathException;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Objects;
@@ -35,10 +39,9 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Pattern;
 
 /**
- * Receives files over TCP, but only after a {@link TransferRequestHandler} accepts them.
+ * Receives files and folders over TCP, but only after a {@link TransferRequestHandler} accepts them.
  * <ul>
  *   <li>{@link #start()}: keeps running and handles many transfers at the same time;</li>
  *   <li>{@link #receiveOneFile()}: handles exactly one transfer on the calling thread.</li>
@@ -52,11 +55,11 @@ public final class FileReceiver implements AutoCloseable {
     /** TEMPORARY SECURITY RESTRICTION: accept connections from this computer only, until encryption and authentication exist. */
     private static final InetAddress BIND_ADDRESS = InetAddress.ofLiteral("127.0.0.1");
 
-    /** Names Windows treats as devices, with or without an extension. Rejected on every OS for portability. */
-    private static final Pattern RESERVED_NAMES =
-            Pattern.compile("(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?");
-
-    private record Request(SenderInfo sender, String fileName, long size) {
+    /** @param manifest null for a single file */
+    private record Request(SenderInfo sender, String name, long size, int fileCount, FolderManifest manifest) {
+        boolean folder() {
+            return manifest != null;
+        }
     }
 
     private final ServerSocket serverSocket;
@@ -66,7 +69,7 @@ public final class FileReceiver implements AutoCloseable {
     private final TransferListener listener;
     private final Semaphore freeSlots;
     private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
-    private final Object saveLock = new Object();  // makes "choose a free name + move the file" atomic
+    private final Object saveLock = new Object();  // makes "choose a free name + move" atomic
     private final Object spaceLock = new Object();
     private long reservedBytes;                    // guarded by spaceLock
     private final AtomicBoolean started = new AtomicBoolean(false);
@@ -84,8 +87,8 @@ public final class FileReceiver implements AutoCloseable {
 
     /**
      * @param port            port to listen on (0 = let the OS choose a free port)
-     * @param outputDirectory where received files are saved (created if missing)
-     * @param config          timeout, size limit, free-space reserve, concurrency limit
+     * @param outputDirectory where received files and folders are saved (created if missing)
+     * @param config          timeout, size and file-count limits, free-space reserve, concurrency limit
      * @param requestHandler  decides about every incoming request
      * @param listener        receives progress updates for accepted transfers
      */
@@ -164,7 +167,7 @@ public final class FileReceiver implements AutoCloseable {
 
     // ---------- one-shot mode ----------
 
-    /** Waits for one sender, handles one request on this thread and returns where the file was saved. */
+    /** Waits for one sender, handles one request on this thread and returns where it was saved. */
     public Path receiveOneFile() throws TransferException {
         if (started.get()) {
             throw new IllegalStateException("The receiver is running in persistent mode.");
@@ -189,8 +192,12 @@ public final class FileReceiver implements AutoCloseable {
 
         // Checks that need no human come first.
         if (request.size() > config.maxFileSizeBytes()) {
-            throw reject(out, TransferStatus.FILE_TOO_LARGE, "The file is larger than the allowed maximum ("
+            throw reject(out, TransferStatus.FILE_TOO_LARGE, "The transfer is larger than the allowed maximum ("
                     + Formatters.bytes(config.maxFileSizeBytes()) + ").");
+        }
+        if (request.fileCount() > config.maxFileCount()) {
+            throw reject(out, TransferStatus.TOO_MANY_FILES,
+                    "The folder has more files than allowed (" + config.maxFileCount() + ").");
         }
         if (!freeSlots.tryAcquire()) {
             throw reject(out, TransferStatus.BUSY, "Too many transfers in progress.");
@@ -204,7 +211,7 @@ public final class FileReceiver implements AutoCloseable {
                 awaitDecision(socket, request, out); // throws unless accepted
                 sendStatus(out, TransferStatus.ACCEPTED);
                 socket.setSoTimeout(ProtocolConstants.SOCKET_TIMEOUT_MS);
-                return receiveData(request, in, out);
+                return request.folder() ? receiveFolder(request, in, out) : receiveFile(request, in, out);
             } finally {
                 releaseSpace(request.size());
             }
@@ -221,14 +228,27 @@ public final class FileReceiver implements AutoCloseable {
         if (version != ProtocolConstants.VERSION) {
             throw reject(out, TransferStatus.INVALID_REQUEST, "Unsupported protocol version: " + version);
         }
+        int kind = in.readUnsignedByte();
+        if (kind != ProtocolConstants.KIND_FILE && kind != ProtocolConstants.KIND_FOLDER) {
+            throw reject(out, TransferStatus.INVALID_REQUEST, "Unknown request type.");
+        }
 
         // Read the WHOLE request before judging it. Unread bytes would make closing the socket
         // reset the connection, which could destroy our reply before the sender reads it.
         long idHigh = in.readLong();
         long idLow = in.readLong();
         String rawSenderName = in.readUTF();
-        String rawFileName = in.readUTF();
-        long size = in.readLong();
+
+        String rawFileName = null;
+        long size = 0;
+        FolderManifest manifest = null;
+        if (kind == ProtocolConstants.KIND_FILE) {
+            rawFileName = in.readUTF();
+            size = in.readLong();
+        } else {
+            manifest = FolderManifest.read(in).orElseThrow(
+                    () -> reject(out, TransferStatus.INVALID_REQUEST, "Invalid or oversized folder listing."));
+        }
 
         SenderInfo sender;
         try {
@@ -236,19 +256,28 @@ public final class FileReceiver implements AutoCloseable {
         } catch (IllegalArgumentException e) {
             throw reject(out, TransferStatus.INVALID_REQUEST, "Invalid sender information.");
         }
-        String fileName = sanitizeFileName(rawFileName).orElseThrow(
-                () -> reject(out, TransferStatus.INVALID_REQUEST, "The sender used an invalid file name."));
-        if (size < 0) {
-            throw reject(out, TransferStatus.INVALID_REQUEST, "Invalid file size.");
+
+        if (manifest == null) {
+            String fileName = sanitizeFileName(rawFileName).orElseThrow(
+                    () -> reject(out, TransferStatus.INVALID_REQUEST, "The sender used an invalid file name."));
+            if (size < 0) {
+                throw reject(out, TransferStatus.INVALID_REQUEST, "Invalid file size.");
+            }
+            return new Request(sender, fileName, size, 1, null);
         }
-        return new Request(sender, fileName, size);
+        if (manifest.findProblem().isPresent()) { // the detail is for the sender; never echo sender-chosen names
+            throw reject(out, TransferStatus.INVALID_REQUEST, "The folder contains an unsafe or conflicting path.");
+        }
+        return new Request(sender, manifest.folderName(), manifest.totalBytes(), manifest.fileCount(), manifest);
     }
 
     /** Asks the handler and waits (up to the configured timeout). Returns normally only if accepted. */
     private void awaitDecision(Socket socket, Request request, DataOutputStream out) throws TransferException {
         IncomingTransferRequest incoming = new IncomingTransferRequest(
-                UUID.randomUUID(), request.sender().displayName(), request.sender().id(),
-                socket.getInetAddress(), request.fileName(), request.size(),
+                UUID.randomUUID(),
+                request.folder() ? IncomingTransferRequest.Kind.FOLDER : IncomingTransferRequest.Kind.FILE,
+                request.sender().displayName(), request.sender().id(), socket.getInetAddress(),
+                request.name(), request.size(), request.fileCount(),
                 Instant.now().plus(config.requestTimeout()));
 
         CompletableFuture<Boolean> decision;
@@ -278,9 +307,11 @@ public final class FileReceiver implements AutoCloseable {
         }
     }
 
-    private Path receiveData(Request request, DataInputStream in, DataOutputStream out)
+    // ---------- receiving a single file ----------
+
+    private Path receiveFile(Request request, DataInputStream in, DataOutputStream out)
             throws IOException, TransferException {
-        ProgressTracker tracker = new ProgressTracker(Direction.RECEIVE, request.fileName(), request.size(), listener);
+        ProgressTracker tracker = new ProgressTracker(Direction.RECEIVE, request.name(), request.size(), listener);
         tracker.start();
 
         Path tempFile = null;
@@ -296,7 +327,7 @@ public final class FileReceiver implements AutoCloseable {
                         "Integrity check failed: the received file is corrupted.");
             }
 
-            Path target = moveToFinalLocation(tempFile, request.fileName());
+            Path target = moveToFinalLocation(tempFile, request.name(), true);
             sendStatus(out, TransferStatus.SUCCESS);
             tracker.complete(target);
             return target;
@@ -313,18 +344,92 @@ public final class FileReceiver implements AutoCloseable {
         }
     }
 
-    /** Copies exactly {@code size} bytes into {@code target} and returns their SHA-256 hash. */
-    private byte[] copyToFile(InputStream in, Path target, long size, ProgressTracker tracker)
+    // ---------- receiving a folder ----------
+
+    /**
+     * Writes everything into a private staging directory and renames it to its final name only
+     * after every file has been verified, so an incomplete folder is never visible.
+     */
+    private Path receiveFolder(Request request, DataInputStream in, DataOutputStream out)
             throws IOException, TransferException {
+        ProgressTracker tracker = new ProgressTracker(Direction.RECEIVE, request.name(), request.size(), listener);
+        tracker.start();
+
+        Path staging = null;
+        try {
+            staging = Files.createTempDirectory(outputDirectory, "incoming-folder-");
+            Path root = staging.toRealPath();
+
+            for (FolderManifest.Entry entry : request.manifest().entries()) {
+                Path target = resolveInside(root, entry.path());
+                if (entry.directory()) {
+                    createDirectoriesInside(root, target);
+                    continue;
+                }
+                createDirectoriesInside(root, target.getParent());
+
+                // CREATE_NEW: never overwrites and never follows an existing link.
+                byte[] actualChecksum = copyToFile(in, target, entry.size(), tracker,
+                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                byte[] expectedChecksum = new byte[Sha256.LENGTH];
+                in.readFully(expectedChecksum);
+                if (!MessageDigest.isEqual(expectedChecksum, actualChecksum)) {
+                    throw reject(out, TransferStatus.CHECKSUM_MISMATCH,
+                            "Integrity check failed: a file in the folder is corrupted.");
+                }
+            }
+
+            Path target = moveToFinalLocation(staging, request.name(), false);
+            sendStatus(out, TransferStatus.SUCCESS);
+            tracker.complete(target);
+            return target;
+
+        } catch (IOException e) {
+            deleteTreeQuietly(staging); // clean up BEFORE announcing the failure
+            sendStatus(out, TransferStatus.RECEIVER_ERROR);
+            tracker.fail(e);
+            throw e;
+        } catch (TransferException | RuntimeException e) {
+            deleteTreeQuietly(staging);
+            tracker.fail(e);
+            throw e;
+        }
+    }
+
+    /** Joins validated segments onto the staging root and double-checks the result stays inside. */
+    private static Path resolveInside(Path root, String relativePath) throws TransferException {
+        Path resolved = root;
+        for (String segment : relativePath.split("/")) {
+            resolved = resolved.resolve(segment);
+        }
+        if (!resolved.normalize().startsWith(root)) {
+            throw new TransferException("A path points outside the target folder.");
+        }
+        return resolved;
+    }
+
+    /** Creates the directory, then verifies its real location (no link may lead out of the staging folder). */
+    private static void createDirectoriesInside(Path root, Path directory) throws IOException, TransferException {
+        Files.createDirectories(directory);
+        if (!directory.toRealPath().startsWith(root)) {
+            throw new TransferException("A path points outside the target folder.");
+        }
+    }
+
+    // ---------- copying ----------
+
+    /** Copies exactly {@code size} bytes into {@code target} and returns their SHA-256 hash. */
+    private byte[] copyToFile(InputStream in, Path target, long size, ProgressTracker tracker,
+                              OpenOption... options) throws IOException, TransferException {
         MessageDigest digest = Sha256.newDigest();
         byte[] buffer = new byte[ProtocolConstants.BUFFER_SIZE];
         long remaining = size;
 
-        try (OutputStream fileOut = Files.newOutputStream(target)) {
+        try (OutputStream fileOut = Files.newOutputStream(target, options)) {
             while (remaining > 0) {
                 int read = in.read(buffer, 0, (int) Math.min(buffer.length, remaining));
                 if (read == -1) {
-                    throw new TransferException("The connection closed before the whole file arrived.");
+                    throw new TransferException("The connection closed before everything arrived.");
                 }
                 fileOut.write(buffer, 0, read);
                 digest.update(buffer, 0, read);
@@ -340,20 +445,19 @@ public final class FileReceiver implements AutoCloseable {
     /** Reserves {@code size} bytes if the disk can hold them plus the configured free-space reserve. */
     private boolean reserveSpace(long size) {
         synchronized (spaceLock) {
+            long usable;
             try {
-                long usable = Files.getFileStore(outputDirectory).getUsableSpace();
-
-                if (reservedBytes > usable
-                        || size > usable - reservedBytes
-                        || config.minFreeSpaceBytes() > usable - reservedBytes - size) {
-                    return false;
-                }
+                usable = Files.getFileStore(outputDirectory).getUsableSpace();
             } catch (IOException e) {
-                LOGGER.log(System.Logger.Level.WARNING,
-                        "Could not check free disk space: " + e.getMessage());
+                LOGGER.log(System.Logger.Level.WARNING, "Could not determine free disk space: " + e.getMessage());
+                return false; // cannot prove there is room, so refuse
+            }
+            // Conservative: bytes already written by running transfers count twice (as used and as
+            // reserved), which only errs on the safe side. Subtractions of non-negative values: no overflow.
+            long available = usable - reservedBytes;
+            if (available < 0 || size > available || available - size < config.minFreeSpaceBytes()) {
                 return false;
             }
-
             reservedBytes += size;
             return true;
         }
@@ -365,43 +469,30 @@ public final class FileReceiver implements AutoCloseable {
         }
     }
 
-    // ---------- file names ----------
+    // ---------- names ----------
 
     /**
      * Never trust a file name from the network. Keeps only the last path segment, so
-     * "../../x.txt" becomes "x.txt", and rejects names that are unsafe on common systems.
+     * "../../x.txt" becomes "x.txt", then applies the shared safety rules.
      */
     private Optional<String> sanitizeFileName(String rawName) {
         String name = rawName.replace('\\', '/');
-        name = name.substring(name.lastIndexOf('/') + 1).trim();
-
-        if (name.isEmpty() || name.equals(".") || name.equals("..") || name.endsWith(".")
-                || name.length() > ProtocolConstants.MAX_FILE_NAME_LENGTH
-                || RESERVED_NAMES.matcher(name).matches()
-                || name.codePoints().anyMatch(
-                cp -> Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT)) {
-            return Optional.empty();
-        }
-        try {
-            outputDirectory.resolve(name); // throws if the OS considers the name illegal
-        } catch (InvalidPathException e) {
-            return Optional.empty();
-        }
-        return Optional.of(name);
+        name = name.substring(name.lastIndexOf('/') + 1);
+        return PathRules.isSafeName(name) ? Optional.of(name) : Optional.empty();
     }
 
-    /** Picks a name that does not exist yet and moves the file there, as one atomic step. */
-    private Path moveToFinalLocation(Path tempFile, String fileName) throws IOException {
+    /** Picks a name that does not exist yet and moves the file or folder there, as one atomic step. */
+    private Path moveToFinalLocation(Path source, String name, boolean splitExtension) throws IOException {
         synchronized (saveLock) {
-            Path target = uniqueTarget(fileName);
-            Files.move(tempFile, target); // no REPLACE_EXISTING: never overwrites
+            Path target = uniqueTarget(name, splitExtension);
+            Files.move(source, target); // no REPLACE_EXISTING: never overwrites
             return target;
         }
     }
 
     /** Returns outputDirectory/name, or "name (1).ext", "name (2).ext"... if it already exists. */
-    private Path uniqueTarget(String name) {
-        int dot = name.lastIndexOf('.');
+    private Path uniqueTarget(String name, boolean splitExtension) {
+        int dot = splitExtension ? name.lastIndexOf('.') : -1;
         String base = dot > 0 ? name.substring(0, dot) : name;
         String extension = dot > 0 ? name.substring(dot) : "";
 
@@ -441,6 +532,30 @@ public final class FileReceiver implements AutoCloseable {
         }
     }
 
+    /** Deletes a directory tree without following links (a link is removed, never its target). */
+    private static void deleteTreeQuietly(Path root) {
+        if (root == null) {
+            return;
+        }
+        try {
+            Files.walkFileTree(root, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    Files.delete(file);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
+                    Files.delete(dir);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            LOGGER.log(System.Logger.Level.WARNING, "Could not fully delete " + root + ": " + e.getMessage());
+        }
+    }
+
     private static void closeQuietly(Socket socket) {
         try {
             socket.close();
@@ -449,7 +564,7 @@ public final class FileReceiver implements AutoCloseable {
         }
     }
 
-    /** Stops listening, aborts pending requests and running transfers (partial files are deleted). */
+    /** Stops listening, aborts pending requests and running transfers (partial data is deleted). */
     @Override
     public void close() throws TransferException {
         IOException failure = null;
