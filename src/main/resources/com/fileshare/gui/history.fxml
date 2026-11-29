@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.Button?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.TableView?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.Region?>
+<?import javafx.scene.layout.VBox?>
+
+<VBox xmlns="http://javafx.com/javafx/25" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.fileshare.gui.HistoryController" styleClass="page" spacing="14">
+    <HBox alignment="CENTER_LEFT" spacing="12">
+        <Label text="History" styleClass="page-title"/>
+        <Region HBox.hgrow="ALWAYS"/>
+        <Button text="Clear history" onAction="#onClear"/>
+    </HBox>
+    <Label styleClass="muted" text="This session only. Clearing the history never deletes received files."/>
+    <TableView fx:id="table" VBox.vgrow="ALWAYS"/>
+</VBox>

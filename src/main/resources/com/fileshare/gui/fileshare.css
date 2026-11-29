@@ -1,0 +1,139 @@
+/* FileShare - "Obsidian Blue". Dark is the default; the ThemeManager adds ".light" for the light theme. */
+.root, .dialog-pane {
+    -fs-bg: #101216;
+    -fs-sidebar: #171A20;
+    -fs-surface: #20252D;
+    -fs-accent: #608BFA;
+    -fs-text: #F3F5F8;
+    -fs-border: #303744;
+    -fs-muted: #9AA4B2;
+    -fs-ok: #4CC38A;
+    -fs-warn: #E5B45A;
+    -fs-danger: #F0616D;
+
+    -fx-base: #20252D;
+    -fx-background: #101216;
+    -fx-control-inner-background: #20252D;
+    -fx-accent: #608BFA;
+    -fx-focus-color: #608BFA;
+    -fx-faint-focus-color: transparent;
+}
+
+.root.light, .dialog-pane.light {
+    -fs-bg: #F4F6FA;
+    -fs-sidebar: #E9EDF4;
+    -fs-surface: #FFFFFF;
+    -fs-accent: #3D6BE0;
+    -fs-text: #14181F;
+    -fs-border: #D3DAE6;
+    -fs-muted: #5B6678;
+    -fs-ok: #1E9E64;
+    -fs-warn: #B7791F;
+    -fs-danger: #D93F4C;
+
+    -fx-base: #E6EAF2;
+    -fx-background: #F4F6FA;
+    -fx-control-inner-background: #FFFFFF;
+    -fx-accent: #3D6BE0;
+    -fx-focus-color: #3D6BE0;
+}
+
+.label { -fx-text-fill: -fs-text; }
+.muted { -fx-text-fill: -fs-muted; }
+
+/* frame */
+.app-root { -fx-background-color: -fs-bg; }
+.sidebar {
+    -fx-background-color: -fs-sidebar;
+    -fx-padding: 18 12 16 12;
+    -fx-border-color: -fs-border;
+    -fx-border-width: 0 1 0 0;
+}
+.app-title { -fx-font-size: 20px; -fx-font-weight: bold; -fx-padding: 0 0 14 8; }
+.nav-button {
+    -fx-background-color: transparent;
+    -fx-background-radius: 8;
+    -fx-background-insets: 0;
+    -fx-alignment: CENTER_LEFT;
+    -fx-padding: 10 14;
+    -fx-font-size: 14px;
+    -fx-text-fill: -fs-muted;
+    -fx-cursor: hand;
+}
+.nav-button:hover { -fx-background-color: -fs-surface; }
+.nav-button:selected { -fx-background-color: -fs-surface; -fx-text-fill: -fs-accent; -fx-font-weight: bold; }
+
+.dot-ok { -fx-fill: -fs-ok; }
+.dot-warn { -fx-fill: -fs-warn; }
+.dot-error { -fx-fill: -fs-danger; }
+
+/* pages */
+.page { -fx-padding: 24; }
+.page-title { -fx-font-size: 22px; -fx-font-weight: bold; }
+.scroll-pane, .scroll-pane > .viewport { -fx-background-color: transparent; }
+.list-view { -fx-background-color: transparent; -fx-padding: 0; }
+.list-cell, .list-cell:filled:hover, .list-cell:filled:selected { -fx-background-color: transparent; -fx-padding: 0 0 10 0; }
+
+/* cards and drop zone */
+.card {
+    -fx-background-color: -fs-surface;
+    -fx-background-radius: 10;
+    -fx-border-color: -fs-border;
+    -fx-border-radius: 10;
+    -fx-padding: 14;
+}
+.card-title { -fx-font-size: 15px; -fx-font-weight: bold; }
+.card:hover { -fx-border-color: -fs-accent; }
+.card.selected { -fx-border-color: -fs-accent; -fx-border-width: 2; }
+.card.drag-over { -fx-background-color: derive(-fs-surface, 12%); -fx-border-color: -fs-accent; }
+.drop-zone {
+    -fx-background-radius: 10;
+    -fx-border-color: -fs-border;
+    -fx-border-radius: 10;
+    -fx-border-style: dashed;
+    -fx-border-width: 2;
+}
+.drop-zone.drag-over { -fx-border-color: -fs-accent; -fx-background-color: -fs-surface; }
+
+.button { -fx-background-radius: 8; }
+.button.primary { -fx-background-color: -fs-accent; -fx-text-fill: #101216; -fx-font-weight: bold; }
+
+/* radar */
+.radar-ring { -fx-fill: transparent; -fx-stroke: -fs-border; -fx-stroke-width: 1; }
+.radar-axis { -fx-stroke: -fs-border; -fx-opacity: 0.6; }
+.radar-pulse { -fx-fill: transparent; -fx-stroke: -fs-accent; -fx-stroke-width: 2; }
+.radar-sweep { -fx-fill: rgba(96, 139, 250, 0.22); }
+.radar-me { -fx-fill: -fs-text; }
+.radar-device { -fx-fill: -fs-accent; -fx-stroke: -fs-bg; -fx-stroke-width: 2; }
+.radar-device:hover, .radar-device.selected { -fx-stroke: -fs-text; }
+.radar-label { -fx-font-size: 11px; -fx-text-fill: -fs-muted; }
+
+/* dialogs */
+.dialog-pane { -fx-background-color: -fs-bg; }
+.dialog-pane > .header-panel { -fx-background-color: -fs-sidebar; }
+
+/* Dropdown menus */
+.combo-box-popup .list-view {
+    -fx-background-color: -fs-surface;
+    -fx-border-color: -fs-border;
+    -fx-padding: 2;
+}
+
+.combo-box-popup .list-cell {
+    -fx-background-color: -fs-surface;
+    -fx-text-fill: -fs-text;
+    -fx-padding: 6 10;
+}
+
+.combo-box-popup .list-cell:filled:hover,
+.combo-box-popup .list-cell:filled:selected {
+    -fx-background-color: -fs-accent;
+    -fx-text-fill: white;
+}
+
+/* Selected dropdown value */
+.combo-box > .list-cell {
+    -fx-padding: 5 8;
+    -fx-alignment: CENTER_LEFT;
+    -fx-text-fill: -fs-text;
+}

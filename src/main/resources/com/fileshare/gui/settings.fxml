@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.Button?>
+<?import javafx.scene.control.CheckBox?>
+<?import javafx.scene.control.ComboBox?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.TextField?>
+<?import javafx.scene.layout.ColumnConstraints?>
+<?import javafx.scene.layout.GridPane?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.VBox?>
+
+<VBox xmlns="http://javafx.com/javafx/25" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.fileshare.gui.SettingsController" styleClass="page" spacing="16">
+    <Label text="Settings" styleClass="page-title"/>
+    <GridPane hgap="14" vgap="12">
+        <columnConstraints>
+            <ColumnConstraints minWidth="190"/>
+            <ColumnConstraints hgrow="ALWAYS"/>
+            <ColumnConstraints/>
+        </columnConstraints>
+        <Label text="Device name" GridPane.rowIndex="0"/>
+        <TextField fx:id="nameField" GridPane.rowIndex="0" GridPane.columnIndex="1" GridPane.columnSpan="2"/>
+        <Label text="Appearance" GridPane.rowIndex="1"/>
+        <ComboBox fx:id="appearanceBox" GridPane.rowIndex="1" GridPane.columnIndex="1"/>
+        <Label text="Download location" GridPane.rowIndex="2"/>
+        <TextField fx:id="downloadField" GridPane.rowIndex="2" GridPane.columnIndex="1"/>
+        <Button text="Browse…" onAction="#onBrowse" GridPane.rowIndex="2" GridPane.columnIndex="2"/>
+        <Label text="Discoverability" GridPane.rowIndex="3"/>
+        <CheckBox fx:id="discoverableCheck" text="Visible to nearby devices" GridPane.rowIndex="3" GridPane.columnIndex="1"/>
+        <Label text="Request timeout (seconds)" GridPane.rowIndex="4"/>
+        <TextField fx:id="timeoutField" maxWidth="120" GridPane.rowIndex="4" GridPane.columnIndex="1"/>
+        <Label text="Maximum transfer size (MB)" GridPane.rowIndex="5"/>
+        <TextField fx:id="maxSizeField" maxWidth="160" GridPane.rowIndex="5" GridPane.columnIndex="1"/>
+        <Label text="Maximum files per folder" GridPane.rowIndex="6"/>
+        <TextField fx:id="maxFilesField" maxWidth="120" GridPane.rowIndex="6" GridPane.columnIndex="1"/>
+        <Label text="Auto-accept" GridPane.rowIndex="7"/>
+        <CheckBox fx:id="autoAcceptCheck" text="Not available until devices can be verified"
+                  GridPane.rowIndex="7" GridPane.columnIndex="1"/>
+    </GridPane>
+    <Label styleClass="muted" wrapText="true"
+           text="Applying changes restarts the receiver and discovery. Settings are kept for this session only."/>
+    <HBox spacing="12" alignment="CENTER_LEFT">
+        <Button text="Apply" onAction="#onApply" styleClass="primary"/>
+        <Label fx:id="messageLabel" wrapText="true"/>
+    </HBox>
+</VBox>
