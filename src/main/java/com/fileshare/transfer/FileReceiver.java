@@ -39,6 +39,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Map;
 
 /**
  * Receives files and folders over TCP, but only after a {@link TransferRequestHandler} accepts them.
@@ -69,6 +70,7 @@ public final class FileReceiver implements AutoCloseable {
     private final TransferListener listener;
     private final Semaphore freeSlots;
     private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, Socket> transfersById = new ConcurrentHashMap<>();
     private final Object saveLock = new Object();  // makes "choose a free name + move" atomic
     private final Object spaceLock = new Object();
     private long reservedBytes;                    // guarded by spaceLock
@@ -180,7 +182,14 @@ public final class FileReceiver implements AutoCloseable {
             throw new TransferException("Transfer failed: " + e.getMessage(), e);
         }
     }
-
+    public boolean cancelTransfer(UUID transferId) {
+        Socket socket = transfersById.get(transferId);
+        if (socket == null) {
+            return false;
+        }
+        closeQuietly(socket);
+        return true;
+    }
     // ---------- protocol ----------
 
     private Path receive(Socket socket) throws IOException, TransferException {
@@ -208,10 +217,17 @@ public final class FileReceiver implements AutoCloseable {
                         + Formatters.bytes(request.size()) + ".");
             }
             try {
-                awaitDecision(socket, request, out); // throws unless accepted
+                UUID transferId = awaitDecision(socket, request, out);
                 sendStatus(out, TransferStatus.ACCEPTED);
                 socket.setSoTimeout(ProtocolConstants.SOCKET_TIMEOUT_MS);
-                return request.folder() ? receiveFolder(request, in, out) : receiveFile(request, in, out);
+
+                transfersById.put(transferId, socket);
+                try {
+                    return request.folder() ? receiveFolder(request, transferId, in, out)
+                            : receiveFile(request, transferId, in, out);
+                } finally {
+                    transfersById.remove(transferId);
+                }
             } finally {
                 releaseSpace(request.size());
             }
@@ -272,7 +288,7 @@ public final class FileReceiver implements AutoCloseable {
     }
 
     /** Asks the handler and waits (up to the configured timeout). Returns normally only if accepted. */
-    private void awaitDecision(Socket socket, Request request, DataOutputStream out) throws TransferException {
+    private UUID awaitDecision(Socket socket, Request request, DataOutputStream out) throws TransferException {
         IncomingTransferRequest incoming = new IncomingTransferRequest(
                 UUID.randomUUID(),
                 request.folder() ? IncomingTransferRequest.Kind.FOLDER : IncomingTransferRequest.Kind.FILE,
@@ -290,7 +306,7 @@ public final class FileReceiver implements AutoCloseable {
 
         try {
             if (Boolean.TRUE.equals(decision.get(config.requestTimeout().toMillis(), TimeUnit.MILLISECONDS))) {
-                return;
+                return incoming.requestId();
             }
             throw reject(out, TransferStatus.DECLINED, "The transfer was declined.");
         } catch (TimeoutException e) {
@@ -309,9 +325,10 @@ public final class FileReceiver implements AutoCloseable {
 
     // ---------- receiving a single file ----------
 
-    private Path receiveFile(Request request, DataInputStream in, DataOutputStream out)
+    private Path receiveFile(Request request, UUID transferId, DataInputStream in, DataOutputStream out)
             throws IOException, TransferException {
-        ProgressTracker tracker = new ProgressTracker(Direction.RECEIVE, request.name(), request.size(), listener);
+        ProgressTracker tracker = new ProgressTracker(Direction.RECEIVE, request.name(), request.size(), listener)
+                .withId(transferId);
         tracker.start();
 
         Path tempFile = null;
@@ -350,9 +367,10 @@ public final class FileReceiver implements AutoCloseable {
      * Writes everything into a private staging directory and renames it to its final name only
      * after every file has been verified, so an incomplete folder is never visible.
      */
-    private Path receiveFolder(Request request, DataInputStream in, DataOutputStream out)
+    private Path receiveFolder(Request request, UUID transferId, DataInputStream in, DataOutputStream out)
             throws IOException, TransferException {
-        ProgressTracker tracker = new ProgressTracker(Direction.RECEIVE, request.name(), request.size(), listener);
+        ProgressTracker tracker = new ProgressTracker(Direction.RECEIVE, request.name(), request.size(), listener)
+                .withId(transferId);
         tracker.start();
 
         Path staging = null;

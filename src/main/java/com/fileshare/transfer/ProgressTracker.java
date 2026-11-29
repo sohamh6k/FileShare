@@ -19,7 +19,7 @@ final class ProgressTracker {
     private static final long EMIT_INTERVAL_NANOS = 100_000_000L; // 100 ms
     private static final double SMOOTHING = 0.3; // weight of the newest speed sample
 
-    private final UUID id = UUID.randomUUID();
+    private UUID id = UUID.randomUUID();
     private final Direction direction;
     private final String fileName;
     private final long totalBytes;
@@ -113,5 +113,10 @@ final class ProgressTracker {
         } catch (RuntimeException e) {
             LOGGER.log(System.Logger.Level.WARNING, "A transfer listener failed", e);
         }
+    }
+
+    ProgressTracker withId(UUID id) {
+        this.id = id;
+        return this;
     }
 }

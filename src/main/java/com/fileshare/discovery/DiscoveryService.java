@@ -41,6 +41,7 @@ public final class DiscoveryService implements AutoCloseable {
     private final Object sendLock = new Object();
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private volatile boolean announcing = true;
 
     // Assigned in start(), before the background threads are created.
     private List<NetworkInterface> joinedInterfaces = List.of();
@@ -67,6 +68,17 @@ public final class DiscoveryService implements AutoCloseable {
     /** A snapshot of the devices currently known (never includes this device). */
     public List<DiscoveredDevice> getDevices() {
         return registry.getDevices();
+    }
+
+    public void setAnnouncing(boolean enabled) {
+        synchronized (sendLock) {
+            boolean wasAnnouncing = announcing;
+            announcing = enabled;
+
+            if (wasAnnouncing && !enabled && sendSocket != null && !closed.get()) {
+                send(DiscoveryMessage.Type.GOODBYE);
+            }
+        }
     }
 
     /**
@@ -113,7 +125,9 @@ public final class DiscoveryService implements AutoCloseable {
             }
         }
         if (sendSocket != null) {
-            send(DiscoveryMessage.Type.GOODBYE);
+            if (announcing) {
+                send(DiscoveryMessage.Type.GOODBYE);
+            }
             sendSocket.close();
         }
         if (receiveSocket != null) {
@@ -190,10 +204,13 @@ public final class DiscoveryService implements AutoCloseable {
 
     private void announceAndSweep() {
         try {
-            send(DiscoveryMessage.Type.ANNOUNCE);
+            synchronized (sendLock) {
+                if (announcing) {
+                    send(DiscoveryMessage.Type.ANNOUNCE);
+                }
+            }
             registry.removeExpired();
         } catch (RuntimeException e) {
-            // An uncaught exception would silently cancel all future runs of the schedule.
             LOGGER.log(System.Logger.Level.ERROR, "Discovery announcement failed", e);
         }
     }
