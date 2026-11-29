@@ -108,4 +108,34 @@ class DiscoveryServiceTest {
             left.countDown();
         }
     }
+
+    @Test
+    void aHiddenServiceIsNotDiscoveredButStillSeesOthers() throws Exception {
+        TestListener aliceHears = new TestListener();
+        TestListener bobHears = new TestListener();
+
+        try (DiscoveryService alice = new DiscoveryService(DeviceInfo.create("Alice", 50001), config);
+             DiscoveryService bob = new DiscoveryService(DeviceInfo.create("Bob", 50002), config)) {
+
+            alice.addListener(aliceHears);
+            bob.addListener(bobHears);
+
+            alice.setAnnouncing(false);
+            alice.start();
+            bob.start();
+
+            assertTrue(aliceHears.joined.await(5, TimeUnit.SECONDS),
+                    "a hidden service still sees others");
+
+            Thread.sleep(600);
+
+            assertTrue(bob.getDevices().isEmpty(),
+                    "Bob must not see the hidden Alice");
+
+            alice.setAnnouncing(true);
+
+            assertTrue(bobHears.joined.await(5, TimeUnit.SECONDS),
+                    "Bob sees Alice once she is visible again");
+        }
+    }
 }
